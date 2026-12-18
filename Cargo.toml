@@ -1,0 +1,20 @@
+[package]
+name = "figma-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "A desktop application for Figma built with Rust."
+license = "MIT"
+
+[dependencies]
+tao = "0.34"
+wry = "0.53"
+dirs = "5"
+open = "5"
+
+
+[profile.release]
+lto = true
+strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
