@@ -41,6 +41,8 @@ enum UserEvent {
     ReloadCss,
     /// Load failed or web process died: show retry page.
     Failed(String),
+    /// Page rendered: drop native spinner.
+    Ready,
 }
 
 /// Dark background shown before first paint (avoids white flash).
@@ -48,12 +50,8 @@ const BG: (u8, u8, u8, u8) = (30, 30, 30, 255);
 
 fn loader_html() -> String {
     format!(
-        r#"<!doctype html><meta charset=utf-8><style>
-html,body{{margin:0;height:100%;background:#1e1e1e}}
-body{{display:flex;align-items:center;justify-content:center}}
-i{{width:36px;height:36px;border:3px solid #444;border-top-color:#0d99ff;border-radius:50%;animation:s .8s linear infinite}}
-@keyframes s{{to{{transform:rotate(360deg)}}}}</style><i></i>
-<script>requestAnimationFrame(()=>setTimeout(()=>location.replace('{HOME_URL}'),60))</script>"#
+        "<!doctype html><meta charset=utf-8><style>html,body{{margin:0;height:100%;background:#1e1e1e}}</style>\
+         <script>requestAnimationFrame(()=>setTimeout(()=>location.replace('{HOME_URL}'),60))</script>"
     )
 }
 
@@ -73,33 +71,40 @@ small{{opacity:.6}}</style>
 }
 
 /// Injected into every page: maps keyboard shortcuts to IPC messages.
-const INIT_SCRIPT: &str = r#"
+const INIT_SCRIPT: &str = r##"
 (function(){
-  if (window.top !== window || !/(^|\.)figma\.com$/.test(location.hostname)) return;
+  if (window.top !== window || !/^https?:$/.test(location.protocol)) return;
+  const ready = () => window.ipc.postMessage('ready');
+  // Off-site top-level pages (login providers etc): no cover, just drop the native spinner.
+  if (!/(^|\.)figma\.com$/.test(location.hostname)) {
+    document.addEventListener('DOMContentLoaded', ready);
+    return;
+  }
+  // Static dark cover hides figma's white pre-render; native spinner shows above it.
   const id = '__fd_loader';
   const mount = () => {
     if (document.getElementById(id)) return;
     const d = document.createElement('div');
     d.id = id;
-    d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#1e1e1e;display:flex;align-items:center;justify-content:center;transition:opacity .25s';
-    d.innerHTML = '<style>@keyframes __fdspin{to{transform:rotate(360deg)}}</style><div style="width:36px;height:36px;border:3px solid #444;border-top-color:#0d99ff;border-radius:50%;animation:__fdspin .8s linear infinite"></div>';
+    d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#1e1e1e;transition:opacity .25s';
     document.documentElement.appendChild(d);
   };
   const hide = () => {
+    ready();
     const d = document.getElementById(id);
     if (!d) return;
     d.style.opacity = '0';
     setTimeout(() => d.remove(), 300);
   };
   mount();
-  let t = Date.now();
+  const t = Date.now();
   let loadedAt = 0;
-  window.addEventListener('load', () => { loadedAt = Date.now(); });
-  const ready = () =>
+  window.addEventListener('load', () => { loadedAt = Date.now(); sessionStorage.removeItem('__fd_retried'); });
+  const isReady = () =>
     (loadedAt && Date.now() - loadedAt > 1200) ||
     !!document.querySelector('canvas');
   const iv = setInterval(() => {
-    if (ready()) { clearInterval(iv); hide(); }
+    if (isReady()) { clearInterval(iv); hide(); }
     else if (Date.now() - t > 45000) {
       // stuck: blank page. Reload once per session.
       clearInterval(iv); hide();
@@ -109,7 +114,6 @@ const INIT_SCRIPT: &str = r#"
       }
     }
   }, 150);
-  window.addEventListener('load', () => sessionStorage.removeItem('__fd_retried'));
 })();
 const ALLOWED = ["figma.com","figmausercontent.com","accounts.google.com","appleid.apple.com","login.microsoftonline.com","stripe.com","hcaptcha.com","challenges.cloudflare.com"];
 document.addEventListener('click', (e) => {
@@ -137,7 +141,7 @@ window.addEventListener('keydown', (e) => {
   else if (ctrl && e.key.toLowerCase() === 'q') cmd = 'quit';
   if (cmd) { e.preventDefault(); window.ipc.postMessage(cmd); }
 }, true);
-"#;
+"##;
 
 fn host_allowed(url: &str) -> bool {
     let Some(rest) = url.split("://").nth(1) else {
@@ -329,14 +333,17 @@ fn main() -> wry::Result<()> {
         use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
         let css = gtk::CssProvider::new();
-        let _ = css.load_from_data(b"window, box, overlay { background-color: #1e1e1e; }");
-        let gw = window.gtk_window();
-        gw.style_context()
-            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        if let Some(vbox) = window.default_vbox() {
-            vbox.style_context()
-                .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let _ = css.load_from_data(
+            b"window, box, overlay { background-color: #1e1e1e; } spinner { color: #0d99ff; }",
+        );
+        if let Some(screen) = gtk::gdk::Screen::default() {
+            gtk::StyleContext::add_provider_for_screen(
+                &screen,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
+        let _ = window.gtk_window();
     }
 
     let mut context = WebContext::new(Some(data_dir()));
@@ -394,6 +401,7 @@ fn main() -> wry::Result<()> {
                     "zoom_reset" => UserEvent::ZoomReset,
                     "fullscreen" => UserEvent::Fullscreen,
                     "quit" => UserEvent::Quit,
+                    "ready" => UserEvent::Ready,
                     _ => return,
                 };
                 let _ = proxy.send_event(ev);
@@ -401,13 +409,26 @@ fn main() -> wry::Result<()> {
         });
 
     #[cfg(target_os = "linux")]
-    let webview = {
+    let (webview, spinner) = {
+        use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         let vbox = window.default_vbox().expect("no default vbox");
-        let wv = builder.build_gtk(vbox)?;
+        // Native spinner floats above the webview: animated by GTK's frame
+        // clock, so page load work can't make it stutter.
+        let overlay = gtk::Overlay::new();
+        vbox.pack_start(&overlay, true, true, 0);
+        let wv = builder.build_gtk(&overlay)?;
+        let spinner = gtk::Spinner::new();
+        spinner.set_size_request(44, 44);
+        spinner.set_halign(gtk::Align::Center);
+        spinner.set_valign(gtk::Align::Center);
+        overlay.add_overlay(&spinner);
+        overlay.set_overlay_pass_through(&spinner, true);
+        overlay.show_all();
+        spinner.start();
         relax_privacy(&wv, proxy.clone());
-        wv
+        (wv, spinner)
     };
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
@@ -486,7 +507,21 @@ fn main() -> wry::Result<()> {
                         "window.__applyUserCss&&window.__applyUserCss(`{escaped}`)"
                     ));
                 }
+                UserEvent::Ready => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use gtk::prelude::*;
+                        spinner.stop();
+                        spinner.hide();
+                    }
+                }
                 UserEvent::Failed(reason) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use gtk::prelude::*;
+                        spinner.stop();
+                        spinner.hide();
+                    }
                     webview.load_html(&error_html(&reason)).ok();
                 }
                 UserEvent::Quit => std::process::exit(0),
