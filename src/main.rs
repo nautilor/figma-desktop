@@ -39,10 +39,78 @@ enum UserEvent {
     Fullscreen,
     Quit,
     ReloadCss,
+    /// Load failed or web process died: show retry page.
+    Failed(String),
+}
+
+/// Dark background shown before first paint (avoids white flash).
+const BG: (u8, u8, u8, u8) = (30, 30, 30, 255);
+
+fn loader_html() -> String {
+    format!(
+        r#"<!doctype html><meta charset=utf-8><style>
+html,body{{margin:0;height:100%;background:#1e1e1e}}
+body{{display:flex;align-items:center;justify-content:center}}
+i{{width:36px;height:36px;border:3px solid #444;border-top-color:#0d99ff;border-radius:50%;animation:s .8s linear infinite}}
+@keyframes s{{to{{transform:rotate(360deg)}}}}</style><i></i>
+<script>requestAnimationFrame(()=>setTimeout(()=>location.replace('{HOME_URL}'),60))</script>"#
+    )
+}
+
+/// Shown when load fails / web process crashes. Retries automatically.
+fn error_html(reason: &str) -> String {
+    format!(
+        r#"<!doctype html><meta charset=utf-8><style>
+html,body{{margin:0;height:100%;background:#1e1e1e;color:#ddd;font:14px system-ui,sans-serif}}
+body{{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}}
+button{{background:#0d99ff;color:#fff;border:0;border-radius:6px;padding:8px 16px;font-size:14px;cursor:pointer}}
+small{{opacity:.6}}</style>
+<div>Couldn't load Figma</div><small>{reason}</small>
+<button onclick="location.replace('{HOME_URL}')">Retry</button>
+<small>Retrying automatically…</small>
+<script>setTimeout(()=>location.replace('{HOME_URL}'),5000)</script>"#
+    )
 }
 
 /// Injected into every page: maps keyboard shortcuts to IPC messages.
 const INIT_SCRIPT: &str = r#"
+(function(){
+  if (window.top !== window || !/(^|\.)figma\.com$/.test(location.hostname)) return;
+  const id = '__fd_loader';
+  const mount = () => {
+    if (document.getElementById(id)) return;
+    const d = document.createElement('div');
+    d.id = id;
+    d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#1e1e1e;display:flex;align-items:center;justify-content:center;transition:opacity .25s';
+    d.innerHTML = '<style>@keyframes __fdspin{to{transform:rotate(360deg)}}</style><div style="width:36px;height:36px;border:3px solid #444;border-top-color:#0d99ff;border-radius:50%;animation:__fdspin .8s linear infinite"></div>';
+    document.documentElement.appendChild(d);
+  };
+  const hide = () => {
+    const d = document.getElementById(id);
+    if (!d) return;
+    d.style.opacity = '0';
+    setTimeout(() => d.remove(), 300);
+  };
+  mount();
+  let t = Date.now();
+  let loadedAt = 0;
+  window.addEventListener('load', () => { loadedAt = Date.now(); });
+  const ready = () =>
+    (loadedAt && Date.now() - loadedAt > 1200) ||
+    !!document.querySelector('canvas');
+  const iv = setInterval(() => {
+    if (ready()) { clearInterval(iv); hide(); }
+    else if (Date.now() - t > 45000) {
+      // stuck: blank page. Reload once per session.
+      clearInterval(iv); hide();
+      if (!sessionStorage.getItem('__fd_retried')) {
+        sessionStorage.setItem('__fd_retried', '1');
+        location.reload();
+      }
+    }
+  }, 150);
+  window.addEventListener('load', () => sessionStorage.removeItem('__fd_retried'));
+})();
 const ALLOWED = ["figma.com","figmausercontent.com","accounts.google.com","appleid.apple.com","login.microsoftonline.com","stripe.com","hcaptcha.com","challenges.cloudflare.com"];
 document.addEventListener('click', (e) => {
   const a = e.target.closest && e.target.closest('a[href]');
@@ -153,13 +221,27 @@ fn css_script(css: &str) -> String {
 /// preview.figma.com) that get 403s when WebKit's tracking prevention
 /// strips third-party cookies, so turn that off for this app.
 #[cfg(target_os = "linux")]
-fn relax_privacy(wv: &wry::WebView) {
+fn relax_privacy(wv: &wry::WebView, proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
     use webkit2gtk::{
         CookieAcceptPolicy, CookieManagerExt, SettingsExt, WebContextExt, WebViewExt,
         WebsiteDataManagerExt,
     };
     use wry::WebViewExtUnix;
     let view = wv.webview();
+    {
+        let p = proxy.clone();
+        view.connect_load_failed(move |_, _, uri, err| {
+            // ignore cancelled loads (user navigations, downloads)
+            if uri.starts_with("http") && !err.matches(webkit2gtk::NetworkError::Cancelled) {
+                let _ = p.send_event(UserEvent::Failed(err.to_string()));
+            }
+            false
+        });
+        let p = proxy;
+        view.connect_web_process_terminated(move |_, reason| {
+            let _ = p.send_event(UserEvent::Failed(format!("web process terminated: {reason:?}")));
+        });
+    }
     if let Some(settings) = view.settings() {
         settings.set_enable_smooth_scrolling(true);
     }
@@ -225,11 +307,11 @@ fn main() -> wry::Result<()> {
     }
 
     let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
-    // Match StartupWMClass in packaging/figma.desktop so the icon is picked up.
+    // Must be a valid GApplication id (needs a dot) or GTK breaks; match StartupWMClass in packaging/figma.desktop so the icon is picked up.
     #[cfg(target_os = "linux")]
     {
         use tao::platform::unix::EventLoopBuilderExtUnix;
-        event_loop_builder.with_app_id("figma-desktop");
+        event_loop_builder.with_app_id("dev.figma.desktop");
     }
     let event_loop = event_loop_builder.build();
     let proxy = event_loop.create_proxy();
@@ -242,10 +324,27 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .expect("failed to create window");
 
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let css = gtk::CssProvider::new();
+        let _ = css.load_from_data(b"window, box, overlay { background-color: #1e1e1e; }");
+        let gw = window.gtk_window();
+        gw.style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        if let Some(vbox) = window.default_vbox() {
+            vbox.style_context()
+                .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+    }
+
     let mut context = WebContext::new(Some(data_dir()));
 
     let builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(HOME_URL)
+        // Local dark loader paints instantly, then hops to Figma.
+        .with_html(loader_html())
+        .with_background_color(BG)
         // Must match the real engine (WebKit): a Chrome UA fails bot checks.
         // A plain Safari UA also avoids Google's embedded-webview block.
         .with_user_agent(USER_AGENT)
@@ -307,7 +406,7 @@ fn main() -> wry::Result<()> {
         use wry::WebViewBuilderExtUnix;
         let vbox = window.default_vbox().expect("no default vbox");
         let wv = builder.build_gtk(vbox)?;
-        relax_privacy(&wv);
+        relax_privacy(&wv, proxy.clone());
         wv
     };
     #[cfg(not(target_os = "linux"))]
@@ -342,7 +441,7 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => std::process::exit(0),
             Event::UserEvent(ev) => match ev {
                 UserEvent::Reload => {
                     let _ = webview.evaluate_script("location.reload()");
@@ -387,7 +486,10 @@ fn main() -> wry::Result<()> {
                         "window.__applyUserCss&&window.__applyUserCss(`{escaped}`)"
                     ));
                 }
-                UserEvent::Quit => *control_flow = ControlFlow::Exit,
+                UserEvent::Failed(reason) => {
+                    webview.load_html(&error_html(&reason)).ok();
+                }
+                UserEvent::Quit => std::process::exit(0),
             },
             _ => {}
         }

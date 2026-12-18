@@ -428,6 +428,7 @@ name = "figma-desktop"
 version = "0.1.0"
 dependencies = [
  "dirs 5.0.1",
+ "gtk",
  "open",
  "tao",
  "webkit2gtk",

@@ -6,4 +6,4 @@ Exec=figma-desktop %U
 Icon=figma-desktop
 Terminal=false
 Categories=Graphics;Design;
-StartupWMClass=figma-desktop
+StartupWMClass=dev.figma.desktop
