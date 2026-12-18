@@ -117,8 +117,6 @@
             export XDG_DATA_DIRS="${schemaDirs}:$XDG_DATA_DIRS"
             export GST_PLUGIN_SYSTEM_PATH_1_0="${gstPluginPath}"
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath buildInputs}:$LD_LIBRARY_PATH"
-            # WebKitGTK DMABUF renderer breaks on some NVIDIA/Wayland setups
-            export WEBKIT_DISABLE_DMABUF_RENDERER=1
           '';
         };
 

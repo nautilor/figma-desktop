@@ -12,6 +12,10 @@ your browser, downloads go to `~/Downloads`.
     nix build
     nix run
 
+## Troubleshooting
+GPU rendering is on by default. If you get blank frames or broken scrolling, try
+`WEBKIT_DISABLE_DMABUF_RENDERER=1 figma-desktop` (slower software-ish path).
+
 ## Shortcuts
 Ctrl+R / F5 reload · Alt+←/→ back/forward · Alt+Home home · Ctrl +/-/0 zoom · F11 fullscreen · Ctrl+Q quit
 

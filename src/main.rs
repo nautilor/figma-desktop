@@ -248,6 +248,8 @@ fn relax_privacy(wv: &wry::WebView, proxy: tao::event_loop::EventLoopProxy<UserE
     }
     if let Some(settings) = view.settings() {
         settings.set_enable_smooth_scrolling(true);
+        settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Always);
+        settings.set_enable_webgl(true);
     }
     if let Some(ctx) = view.context() {
         if let Some(mgr) = ctx.website_data_manager() {
@@ -310,12 +312,9 @@ fn setup_runtime_env() {
 fn main() -> wry::Result<()> {
     #[cfg(target_os = "linux")]
     setup_runtime_env();
-    // WebKitGTK's DMABUF renderer misbehaves on some Wayland/GPU setups
-    // (broken scrolling, blank frames). Respect an explicit user setting.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    }
+    // GPU-accelerated DMABUF rendering is the default (much smoother for
+    // Figma's canvas). If it misbehaves on your GPU/compositor (blank frames,
+    // broken scrolling), run with WEBKIT_DISABLE_DMABUF_RENDERER=1.
 
     let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
     // Must be a valid GApplication id (needs a dot) or GTK breaks; match StartupWMClass in packaging/figma.desktop so the icon is picked up.
