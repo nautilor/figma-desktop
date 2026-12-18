@@ -289,6 +289,13 @@ fn setup_runtime_env() {
             "/usr/lib/gio/modules",
         ],
     );
+    // GSettings schemas (GTK / gsettings-desktop-schemas): without them WebKit
+    // renders nothing outside the dev shell. Baked list is colon-separated.
+    if let Some(dirs) = option_env!("FIGMA_SCHEMA_DIRS") {
+        for dir in dirs.rsplit(':') {
+            add_path("XDG_DATA_DIRS", Some(dir), &[]);
+        }
+    }
     add_path(
         "GST_PLUGIN_SYSTEM_PATH_1_0",
         option_env!("GST_PLUGIN_SYSTEM_PATH_1_0"),

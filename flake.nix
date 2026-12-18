@@ -57,6 +57,20 @@
           gst_all_1.gst-plugins-bad
           gst_all_1.gst-libav
         ];
+        # Baked into the binary at build time (see setup_runtime_env in main.rs)
+        # so it also runs outside the dev shell.
+        schemaDirs = "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}";
+        gioModuleDir = "${pkgs.glib-networking}/lib/gio/modules";
+        gstPluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (
+          with pkgs.gst_all_1;
+          [
+            gstreamer
+            gst-plugins-base
+            gst-plugins-good
+            gst-plugins-bad
+            gst-libav
+          ]
+        );
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
@@ -66,6 +80,10 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = nativeBuildInputs ++ [ pkgs.imagemagick ];
           inherit buildInputs;
+
+          FIGMA_SCHEMA_DIRS = schemaDirs;
+          GIO_MODULE_DIR = gioModuleDir;
+          GST_PLUGIN_SYSTEM_PATH_1_0 = gstPluginPath;
 
           postInstall = ''
             install -Dm644 ${./packaging/figma.desktop} \
@@ -94,20 +112,10 @@
           inherit buildInputs;
 
           shellHook = ''
-            export GIO_MODULE_DIR="${pkgs.glib-networking}/lib/gio/modules"
-            export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}:$XDG_DATA_DIRS"
-            export GST_PLUGIN_SYSTEM_PATH_1_0="${
-              pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (
-                with pkgs.gst_all_1;
-                [
-                  gstreamer
-                  gst-plugins-base
-                  gst-plugins-good
-                  gst-plugins-bad
-                  gst-libav
-                ]
-              )
-            }"
+            export GIO_MODULE_DIR="${gioModuleDir}"
+            export FIGMA_SCHEMA_DIRS="${schemaDirs}"
+            export XDG_DATA_DIRS="${schemaDirs}:$XDG_DATA_DIRS"
+            export GST_PLUGIN_SYSTEM_PATH_1_0="${gstPluginPath}"
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath buildInputs}:$LD_LIBRARY_PATH"
             # WebKitGTK DMABUF renderer breaks on some NVIDIA/Wayland setups
             export WEBKIT_DISABLE_DMABUF_RENDERER=1
